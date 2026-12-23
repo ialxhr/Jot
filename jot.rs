@@ -28,10 +28,11 @@ unsafe extern "system" {
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn LoadCursorW(inst: isize, name: usize) -> isize;
     fn SendMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    fn SendMessageTimeoutW(hwnd: isize, msg: u32, wp: usize, lp: isize, flags: u32, ms: u32, res: *mut usize) -> isize; fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize; fn IsIconic(h: isize) -> i32;
     fn MoveWindow(hwnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
-    fn SetFocus(hwnd: isize) -> isize;
+    fn SetFocus(hwnd: isize) -> isize; fn GetFocus() -> isize; fn ValidateRect(hwnd: isize, rc: *const [i32; 4]) -> i32;
     fn GetKeyState(vk: i32) -> i16;
     fn SetTimer(hwnd: isize, id: usize, ms: u32, f: usize) -> usize;
     fn KillTimer(hwnd: isize, id: usize) -> i32;
@@ -79,7 +80,7 @@ unsafe extern "system" { fn SetWindowTheme(h: isize, app: *const u16, ids: *cons
 unsafe extern "system" { fn AlphaBlend(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, sw: i32, sh: i32, bf: u32) -> i32; }
 #[link(name = "gdi32")]
 unsafe extern "system" {
-    fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize; fn SelectClipRgn(dc: isize, rgn: isize) -> i32; fn CreateDIBSection(dc: isize, bi: *const i32, usage: u32, bits: *mut *mut u32, sec: isize, off: u32) -> isize;
+    fn SetViewportOrgEx(dc: isize, x: i32, y: i32, old: *mut [i32; 2]) -> i32; fn OffsetRgn(rgn: isize, dx: i32, dy: i32) -> i32; fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize; fn SelectClipRgn(dc: isize, rgn: isize) -> i32; fn CreateDIBSection(dc: isize, bi: *const i32, usage: u32, bits: *mut *mut u32, sec: isize, off: u32) -> isize;
     fn CreateSolidBrush(c: u32) -> isize; fn DeleteObject(o: isize) -> i32; fn SelectObject(dc: isize, o: isize) -> isize; fn CreatePen(style: i32, w: i32, c: u32) -> isize; fn GetStockObject(i: i32) -> isize; fn Ellipse(dc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
     fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, outp: u32, clip: u32, quality: u32, pitch: u32, face: *const u16) -> isize;
     fn GetTextExtentPoint32W(dc: isize, s: *const u16, n: i32, sz: *mut [i32; 2]) -> i32;
@@ -154,7 +155,8 @@ static ROOT: OnceLock<PathBuf> = OnceLock::new(); // корень дерева �
 static READ: AtomicBool = AtomicBool::new(false); // показать технические символы: разметка видна на всех строках
 static PIN: AtomicBool = AtomicBool::new(false); // окно поверх остальных
 static BASE: AtomicU32 = AtomicU32::new(0x4130_0000); // размер шрифта в пт как f32 (11.0): A+ / A-
-const BUILD: &str = "22.11.2026-11";
+const LIST_GAP: f32 = 8.0; // интервал после пункта списка, пт
+const BUILD: &str = "23.12.2026-18";
 fn base_pt() -> f32 { f32::from_bits(BASE.load(Relaxed)) }
 
 fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
@@ -279,7 +281,44 @@ fn get_editor_text() -> Vec<u16> {
 fn uniq(d: &Path, stem: &str, ext: &str) -> PathBuf { (1..).map(|n| d.join(if n == 1 { format!("{stem}{ext}") } else { format!("{stem} {n}{ext}") })).find(|p| !p.exists()).unwrap() }
 // Атомарное сохранение: tmp рядом + rename (std на Windows делает MoveFileExW с REPLACE_EXISTING),
 // sync_all до rename: иначе после сбоя питания можно получить пустой файл.
-fn save_file() {
+// Файл, пришедший от второго запуска (WM_COPYDATA): окно разворачивается из мини-режима, файл открывается и выбирается в дереве, окно выходит вперёд.
+fn open_ext(p: PathBuf) {
+    if MINION.load(Relaxed) { leave_mini(); } // до открытия: в мини-режиме дерево пустое
+    if p.is_file() { open_file(p.clone()); let h = find_item(tmsg(0x110A, 0, 0), &p); if h != 0 { tmsg(0x110B, 9, h); } }
+    unsafe { let m = MAIN.load(Relaxed); if IsIconic(m) != 0 { ShowWindow(m, 9); } SetForegroundWindow(m); }
+}
+// При возврате в окно: файл на диске изменили снаружи. Без правок в редакторе - тихо перечитываем (позиция и прокрутка сохраняются); с правками - спрашиваем.
+fn disk_check() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let Some(p) = CUR.lock().unwrap().clone() else { return };
+    let m = mtime(&p);
+    if m == 0 || m == MTIME.load(Relaxed) || BUSY.swap(true, Relaxed) { return; }
+    let keep = send(EM_GETMODIFY, 0, 0) != 0 && !ask(&format!("«{}» изменён вне Jot. Загрузить версию с диска? Несохранённые правки будут потеряны.", p.file_name().unwrap_or_default().to_string_lossy()));
+    if keep { MTIME.store(m, Relaxed); } else { // "Нет": остаёмся со своим текстом, он перезапишет файл при сохранении
+        let (s, mut top) = (sel(), [0i32; 2]);
+        send(EM_GETSCROLLPOS, 0, top.as_mut_ptr() as isize);
+        load(p);
+        let n = get_editor_text().len();
+        set_sel((s[0].max(0) as usize).min(n), (s[1].max(0) as usize).min(n));
+        send(EM_SETSCROLLPOS, 0, top.as_ptr() as isize);
+    }
+    BUSY.store(false, Relaxed);
+}
+// Запись через временный файл рядом: сбой посреди записи оставляет прежний файл целым (fs::write сначала обрезает его). Файл ".tmp" не показывается деревом (только md/txt).
+fn write_atomic(p: &Path, d: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut t = p.as_os_str().to_owned();
+    t.push(".tmp");
+    let t = PathBuf::from(t);
+    let r = (|| { let mut f = std::fs::File::create(&t)?; f.write_all(d)?; f.sync_all()?; std::fs::rename(&t, p) })();
+    if r.is_err() { let _ = std::fs::remove_file(&t); }
+    r
+}
+// Время изменения файла на диске, которое мы видели последним (при чтении и записи): расхождение при возврате в окно = файл изменили снаружи (синхронизация, другой редактор).
+static MTIME: AtomicI64 = AtomicI64::new(0);
+fn mtime(p: &Path) -> i64 { std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64) }
+fn flush() -> bool { send(EM_GETMODIFY, 0, 0) == 0 || save_file() } // true - несохранённого не осталось; иначе текст нельзя заменять или выбрасывать
+fn save_file() -> bool {
     let text = String::from_utf16_lossy(&get_editor_text()).replace('\r', "\n");
     let cur = CUR.lock().unwrap().clone();
     let path = match cur {
@@ -291,17 +330,10 @@ fn save_file() {
             title_sync();
             p
         }
-        None => return,
+        None => return true,
     };
-    let tmp = path.with_extension("md.tmp");
-    let r = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)
-    })();
-    match r { Ok(()) => { send(EM_SETMODIFY, 0, 0); set_title("сохранено"); } Err(e) => error_box(&format!("Не удалось сохранить: {e}")) }
+    let r = write_atomic(&path, text.as_bytes());
+    match r { Ok(()) => { MTIME.store(mtime(&path), Relaxed); send(EM_SETMODIFY, 0, 0); set_title("сохранено"); true } Err(e) => { error_box(&format!("Не удалось сохранить: {e}")); false } }
 }
 
 // Маркер из m одинаковых символов ch в [from, to): ровно вся серия (``` не режется на `, *** не режется на ** и *).
@@ -353,17 +385,29 @@ fn under(t: &[u16], from: usize, to: usize, show: bool) {
     }
 }
 // Формулы \(..\) и \[..\]: шрифт формулы, _{..}/^{..} (или один символ) - нижний/верхний индекс через TOM; служебные символы скрыты вне каретки.
+// Формула с позиции i: \(..\), \[..\], $..$, $$..$$. Возвращает (длина ограничителя, начало закрывающего).
+// У "$" внутри краёв нет пробелов, а после закрывающего нет буквы и цифры: "$5 и $10", "$HOME/$USER" - не формулы.
+fn math_at(t: &[u16], i: usize, to: usize) -> Option<(usize, usize)> {
+    let at = |j: usize| if j < to { t[j] } else { 0 };
+    if t[i] == 92 && matches!(at(i + 1), 40 | 91) {
+        let close = if at(i + 1) == 40 { 41 } else { 93 };
+        return (i + 2..to.saturating_sub(1)).find(|&j| t[j] == 92 && t[j + 1] == close).map(|e| (2, e));
+    }
+    if t[i] != 36 || i > 0 && matches!(t[i - 1], 92 | 36) { return None; }
+    let n = 1 + (at(i + 1) == 36) as usize;
+    if matches!(at(i + n), 0 | 32 | 36) { return None; }
+    let e = (i + n + 1..to).find(|&j| t[j] == 36 && t[j - 1] != 92)?;
+    (t[e - 1] != 32 && (n == 1 || at(e + 1) == 36) && !char::from_u32(at(e + n) as u32).is_some_and(char::is_alphanumeric)).then_some((n, e))
+}
 fn math(t: &[u16], from: usize, to: usize, show: bool) {
     let cmds: Vec<Vec<u16>> = ["\\text", "\\mathrm"].iter().map(|s| s.encode_utf16().collect()).collect();
     let hide = |a: usize, b: usize| if !show { fmt(a, b, T_HIDE); };
     let mut i = from;
-    while i + 1 < to {
-        if t[i] != 92 || !matches!(t[i + 1], 40 | 91) { i += 1; continue; }
-        let close = if t[i + 1] == 40 { 41 } else { 93 };
-        let Some(e) = (i + 2..to - 1).find(|&j| t[j] == 92 && t[j + 1] == close) else { break };
-        fmt(i + 2, e, T_MATH);
-        hide(i, i + 2); hide(e, e + 2);
-        let mut j = i + 2;
+    while i < to {
+        let Some((n, e)) = math_at(t, i, to) else { i += 1; continue };
+        fmt(i + n, e, T_MATH);
+        hide(i, i + n); hide(e, e + n);
+        let mut j = i + n;
         while j < e {
             if matches!(t[j], 94 | 95) && j + 1 < e {
                 let brace = t[j + 1] == 123;
@@ -374,25 +418,33 @@ fn math(t: &[u16], from: usize, to: usize, show: bool) {
             } else if let Some(c) = cmds.iter().find(|c| t[j..e].starts_with(c)) { hide(j, j + c.len()); j += c.len(); }
             else { if matches!(t[j], 123 | 125) { hide(j, j + 1); } j += 1; }
         }
-        i = e + 2;
+        i = e + n;
     }
 }
 // Строка таблицы "| a | b |": ячейки без краевых пробелов. Разделитель - все ячейки из "-" и ":".
 fn cells(t: &[u16], a: usize, b: usize) -> Option<Vec<&[u16]>> {
     let e = (a..b).rev().find(|&i| t[i] != 32)? + 1;
-    (e > a + 1 && t[a] == 124 && t[e - 1] == 124).then(|| t[a + 1..e - 1].split(|&c| c == 124).map(|c| {
+    (e > a + 1 && t[a] == 124 && is_pipe(t, e - 1)).then(|| (a + 1..e).filter(|&i| is_pipe(t, i)).scan(a + 1, |from, i| Some(&t[std::mem::replace(from, i + 1)..i])).map(|c| {
         let st = c.iter().position(|&x| x != 32).unwrap_or(c.len());
         &c[st..c.iter().rposition(|&x| x != 32).map_or(st, |i| i + 1)]
     }).collect())
 }
+fn is_pipe(t: &[u16], i: usize) -> bool { t[i] == 124 && (i == 0 || t[i - 1] != 92) } // граница ячеек; "\|" - обычный символ
 fn is_sep(c: &[&[u16]]) -> bool { c.iter().all(|x| !x.is_empty() && x.iter().all(|&ch| ch == 45 || ch == 58)) }
 
 // Прогон текста ячейки: (текст, флаги: 1 жирный, 2 курсив, 4 код, 8 ссылка, 16 зачёркнутый; адрес). Те же маркеры, что в тексте.
 type Run = (Vec<u16>, u16, Option<String>); // 128 - <u>, 256 - ==
 fn runs(s: &[u16], hdr: bool) -> Vec<Run> {
-    let (mut v, mut cur, mut fl, mut i, mut m): (Vec<Run>, Vec<u16>, u16, usize, bool) = (vec![], vec![], 0, 0, false); // m - внутри формулы \(..\)
+    let (mut v, mut cur, mut fl, mut i, mut m): (Vec<Run>, Vec<u16>, u16, usize, bool) = (vec![], vec![], 0, 0, false); // m - внутри формулы
+    let mut end = (usize::MAX, 0); // закрывающий "$" открытой формулы и его длина
     while i < s.len() {
         let (c, k) = (s[i], s[i..].iter().take_while(|&&x| x == s[i]).count());
+        if i == end.0 || !m && fl & 4 == 0 && s[i] == 36 && math_at(s, i, s.len()).is_some() {
+            if !cur.is_empty() { v.push((std::mem::take(&mut cur), fl, None)); }
+            if i == end.0 { m = false; i += end.1; } else if let Some((n, e)) = math_at(s, i, s.len()) { m = true; end = (e, n); i += n; }
+            continue;
+        }
+        if !m && c == 92 && s.get(i + 1) == Some(&124) { cur.push(124); i += 2; continue; } // "\|" показывается как "|"
         // Формула в ячейке: те же правила, что math() для текста (индексы 32 - нижний, 64 - верхний); \( \) и { } не показываются.
         if fl & 4 == 0 && c == 92 && matches!(s.get(i + 1), Some(40 | 41 | 91 | 93)) { if !cur.is_empty() { v.push((std::mem::take(&mut cur), fl, None)); } m = matches!(s[i + 1], 40 | 91); i += 2; continue; }
         if m && c == 92 { let sl = String::from_utf16_lossy(&s[i..s.len().min(i + 8)]); if let Some(p) = ["\\text", "\\mathrm"].iter().find(|p| sl.starts_with(**p)) { i += p.len(); continue; } }
@@ -492,9 +544,8 @@ fn fences(t: &[u16], lines: &[(usize, usize)]) -> Vec<(usize, bool)> {
 // сдвигом переносятся через правки: удаление одного ``` не переспаривает все блоки ниже, а набираемый ``` не "крадёт" закрывающий у чужих.
 // Свободные кандидаты (новые и сироты) парятся по порядку; если их нечётно, одна лишняя строка - сирота: старая, иначе та, где была правка.
 type Fx = Vec<(usize, usize)>;
-fn mkpairs(t: &[u16], old: &[(usize, usize)], edit: Option<(usize, usize)>) -> Fx {
-    let lines = lines_of(t);
-    let cand = fences(t, &lines);
+fn mkpairs(t: &[u16], lines: &[(usize, usize)], old: &[(usize, usize)], edit: Option<(usize, usize)>) -> Fx {
+    let cand = fences(t, lines);
     let at = |s: usize| cand.binary_search_by_key(&s, |&(i, _)| lines[i].0).ok();
     let (mut used, mut orph, mut out) = (vec![false; cand.len()], vec![], vec![]);
     for &(o, c) in old { // переносимые пары: оба конца ещё кандидаты, закрывающий голый; всё внутри пары - содержимое
@@ -515,8 +566,7 @@ fn mkpairs(t: &[u16], old: &[(usize, usize)], edit: Option<(usize, usize)>) -> F
     out.sort();
     out.into_iter().map(|(i, j)| (lines[cand[i].0].0, lines[cand[j].0].0)).collect()
 }
-fn units(t: &[u16], st: &[(usize, usize)]) -> Vec<Unit> {
-    let lines = lines_of(t);
+fn units(lines: &[(usize, usize)], st: &[(usize, usize)]) -> Vec<Unit> {
     let line = |s: usize| lines.binary_search_by_key(&s, |l| l.0).ok();
     let mut end = vec![None; lines.len()];
     for &(o, c) in st { if let (Some(i), Some(j)) = (line(o), line(c)) { if i < j { end[i] = Some(j); } } }
@@ -538,22 +588,24 @@ fn dirty(old: &[u16], text: &[u16], sel: (usize, usize), psel: (usize, usize), p
     let changed = n != old.len() || pre < n; // текст не менялся: только строки выделения
     let delta = n as isize - old.len() as isize;
     let map = |x: usize| if x < pre { Some(x) } else if x >= old.len() - suf { Some((x as isize + delta) as usize) } else { None }; // None: конец пары в изменённой зоне
-    let st = mkpairs(text, &pst.iter().filter_map(|&(o, c)| Some((map(o)?, map(c)?))).collect::<Vec<_>>(), changed.then_some((pre, n - suf)));
-    if full { return (units(text, &st), st); }
+    let lines = lines_of(text); // один раз на проход: раньше новый текст разбивался на строки заново в mkpairs и units
+    let st = mkpairs(text, &lines, &pst.iter().filter_map(|&(o, c)| Some((map(o)?, map(c)?))).collect::<Vec<_>>(), changed.then_some((pre, n - suf)));
+    if full { return (units(&lines, &st), st); }
     let psel = (psel.0.min(n), psel.1.min(n));
     // Отдельные интервалы, а не их оболочка: клик далеко не перекрашивает всё между ними. Единицу с кареткой не трогаем, если выделение то же:
     // иначе правка вдали от каретки (клик по чекбоксу) прокручивала бы текст к ней.
     let mut iv = if sel != psel { vec![sel, psel] } else { vec![] };
     if changed { iv.push((pre, n - suf)); }
     let sh = |x: usize| if x >= n - suf { (x as isize - delta) as usize } else { x };
-    let known: HashSet<_> = units(old, pst).into_iter().map(|(a, b, f)| (a, b, f.is_some())).collect();
-    (units(text, &st).into_iter().filter(|&(a, b, f)| iv.iter().any(|&(x, y)| a <= y && b >= x) || !known.contains(&(sh(a), sh(b), f.is_some()))).collect(), st)
+    if !changed { let st = pst.to_vec(); return (units(&lines, &st).into_iter().filter(|&(a, b, _)| iv.iter().any(|&(x, y)| a <= y && b >= x)).collect(), st); }
+    let known: HashSet<_> = units(&lines_of(old), pst).into_iter().map(|(a, b, f)| (a, b, f.is_some())).collect();
+    (units(&lines, &st).into_iter().filter(|&(a, b, f)| iv.iter().any(|&(x, y)| a <= y && b >= x) || !known.contains(&(sh(a), sh(b), f.is_some()))).collect(), st)
 }
 
 // Перестилизация только затронутого окна: изменённый фрагмент + строки старого и нового выделения (full - весь документ).
 // Формат вставленного Enter'ом текста наследуется от соседа, поэтому окно сбрасывается заготовкой T_BASE и красится заново.
-static ROWH: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
-static UNITK: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new()); // абзац (начало) -> отпечаток (текст, показана ли разметка), с которым он уже оформлен
+static ROWH: LazyLock<Mutex<HashMap<usize, u32>>> = LazyLock::new(Default::default);
+static UNITK: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(Default::default); // абзац (начало) -> отпечаток (текст, показана ли разметка), с которым он уже оформлен
 fn restyle(full: bool) {
     if DOC.load(Relaxed) == 0 || IN_RESTYLE.swap(true, Relaxed) { return; }
     let (rich, mut tb, av) = (RICH.load(Relaxed), None::<Tb>, avail(RICH.load(Relaxed)));
@@ -569,17 +621,35 @@ fn restyle(full: bool) {
     let text = get_editor_text();
     let n = text.len();
     let (lo, hi) = (s[0].min(s[1]).max(0) as usize, s[0].max(s[1]).max(0) as usize);
-    let in_tbl = { let ps = pstart(&text, lo); cells(&text, ps, eol(&text, ps)).is_some() }; // каретка в строке таблицы (in_table_row тут не годится: замок PREV уже наш)
+    let in_tbl = { let ps = pstart(&text, lo); !in_code(ps) && cells(&text, ps, eol(&text, ps)).is_some() }; // каретка в строке таблицы (in_table_row тут не годится: замок PREV уже наш)
     let mut prev = PREV.lock().unwrap();
     let (plo, phi) = (prev.1, prev.2);
+    let same = text == prev.0; // текст не менялся (клик, смена выделения)
+    let breaks = |t: &[u16]| t.iter().filter(|&&c| c == 13 || c == 62).count(); // абзацы и ">" (конец "<br>")
+    let moved = !same && breaks(&text) != breaks(&prev.0); // число строк изменилось: всё ниже сдвинулось и перерисовывается целиком, при обычном наборе - нет (без дёрганья)
     let mut tspan: Vec<(usize, usize)> = vec![]; // строки таблиц, перестилизованные в этом проходе
+    let mut stale: Vec<(usize, usize)> = vec![]; // участки, спрятанные свёрткой, которая изменилась или перестала действовать (убрали "#", сменился уровень): их формат сбрасывается, иначе текст остаётся скрытым навсегда
     { // свёрнутые заголовки едут вместе с текстом: всё правее места правки сдвигается на изменение длины
         let (pre, delta) = (text.iter().zip(&prev.0).take_while(|(a, b)| a == b).count(), n as isize - prev.0.len() as isize);
-        if delta != 0 { for o in FOLD.lock().unwrap().iter_mut().filter(|o| **o > pre) { *o = (*o as isize + delta).max(0) as usize; } }
+        let mp = |x: usize| (if x > pre { x as isize + delta } else { x as isize }).clamp(0, n as isize) as usize;
+        let mut f = FOLD.lock().unwrap();
+        let mut keep = vec![];
+        for o in f.iter_mut() {
+            let old = fold_range(&prev.0, *o).map(|(a, b)| (mp(a), mp(b)));
+            if delta != 0 && *o > pre { *o = (*o as isize + delta).max(0) as usize; }
+            let new = fold_range(&text, *o);
+            if let Some(r) = old.filter(|&r| new != Some(r)) { stale.push(r); }
+            // Убрали "#" у заголовка ниже свёрнутого раздела того же уровня: раздел "проглотил" бы его текст (граница раздела исчезла) и текст остался бы скрытым.
+            // Такой раздел разворачивается: текст не должен пропадать.
+            keep.push(!old.zip(new).is_some_and(|(r, x)| x.1 > r.1));
+        }
+        let mut k = keep.into_iter();
+        f.retain(|_| k.next().unwrap_or(true));
     }
     let (mut todo, st) = dirty(&prev.0, &text, (lo, hi), (prev.1, prev.2), &prev.3, full);
-    if !full && text != prev.0 { // изменилась строка таблицы: ширины столбцов и высоты меняются у всей группы (при смене одной лишь ячейки - только у строк старого и нового выделения)
-        let all = units(&text, &st);
+    if !stale.is_empty() { let (all, mut have) = (units(&lines_of(&text), &st), todo.iter().map(|u| u.0).collect::<HashSet<usize>>()); for (a, b) in stale { for u in all.iter().filter(|u| u.0 <= b && u.1 >= a) { if have.insert(u.0) { todo.push(*u); } } } }
+    if !full && !same { // изменилась строка таблицы: ширины столбцов и высоты меняются у всей группы (при смене одной лишь ячейки - только у строк старого и нового выделения)
+        let all = units(&lines_of(&text), &st);
         let mut have: HashSet<usize> = todo.iter().map(|u| u.0).collect();
         for &(a, _, _) in todo.clone().iter().filter(|u| u.2.is_none()) {
             let prev_start = if a > 0 { pstart(&text, a - 1) } else { a };
@@ -591,8 +661,21 @@ fn restyle(full: bool) {
     }
     let mut rowh = ROWH.lock().unwrap(); // высоты уже оформленных строк таблиц (начало абзаца -> размер): верны, пока текст прежний; полная перестилизация (свёртка, ширина окна) пересоздаёт
     let mut unitk = UNITK.lock().unwrap();
-    if full || text != prev.0 { rowh.clear(); unitk.clear(); }
+    if full || !same { rowh.clear(); unitk.clear(); }
     RNG.store(new_range(), Relaxed);
+    // Новый файл: заготовка T_BASE ложится на весь документ одним вызовом, и простые абзацы (большая часть) пропускаются: десятки тысяч вызовов TOM на 1.5 МБ текста подвешивали окно.
+    // Видимые строки таблиц и их положение до правок формата. Только видимые: pos() далёкого символа заставляет RichEdit сверстать весь документ (на большом файле - секунды на каждый клик).
+    let (mut trows, mut ys) = (vec![], vec![]);
+    // Только если нет ждущей перерисовки: иначе ValidateRect ниже отменил бы её (проход после Enter следует за проходом, сдвинувшим строки) и на экране остались бы старые линии.
+    if !full && same && unsafe { GetUpdateRect(rich, null_mut(), 0) } == 0 {
+        let (mut r0, mut c) = ([0i32; 4], [0i32; 2]);
+        unsafe { GetClientRect(rich, &mut r0); }
+        c[1] = r0[3];
+        let v0 = send(EM_LINEINDEX, send(EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize, 0).max(0) as usize;
+        let v1 = send(EM_CHARFROMPOS, 0, c.as_ptr() as isize).max(0) as usize;
+        let mut a = pstart(&text, v0.min(n));
+        while a < n && a <= v1 { let e = eol(&text, a); if cells(&text, a, e).is_some() || is_rule(&text[a..e]) { trows.push((a, e)); ys.push(pos(a).1); } a = e + 1; }
+    }
     for (us, ue, fence) in todo {
         let show = READ.load(Relaxed) || lo <= ue && hi >= us; // разметка видна, если блок пересекается с выделением
         let ue1 = (ue + 1).min(n); // конец абзаца включительно
@@ -606,10 +689,10 @@ fn restyle(full: bool) {
                     let g = b.grp.as_ref().unwrap();
                     let hp = g.2[g.0.iter().position(|r| r.0 == us).unwrap()] as f32 * base_pt() + 2.0 * TV_PAD / 1.33; // 1.33 - высота строки Segoe UI в em
                     // Формат строки не менялся и высота та же (текст прежний, смена одной лишь ячейки): не трогаем RichEdit - любая правка формата вызывает его перекладку и кадр дёрганья при отпускании кнопки.
-                    if !rowh.contains(&(us, hp.to_bits())) {
+                    if rowh.get(&us) != Some(&hp.to_bits()) {
                         fmt(us, ue1, T_TINY); // с концом абзаца: после разворачивания раздела он остался бы скрытым и строки слиплись бы
                         fsize(us, us + 1, hp);
-                        rowh.retain(|r| r.0 != us); rowh.push((us, hp.to_bits()));
+                        rowh.insert(us, hp.to_bits());
                     }
                 }
             }
@@ -621,8 +704,8 @@ fn restyle(full: bool) {
         let line = &text[us..ue];
         let sd = show && (fence.is_some() || line.iter().any(|&c| c < 128 && b"#>*`~=[<$!_|\\".contains(&(c as u8))) || is_rule(line)); // ограждение кода: разметка (```) есть всегда
         let key = line.iter().fold(sd as u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01B3));
-        if unitk.contains(&(us, key)) { continue; }
-        unitk.retain(|u| u.0 != us); unitk.push((us, key));
+        if unitk.get(&us) == Some(&key) { continue; }
+        unitk.insert(us, key);
         fmt(us, ue1, T_BASE);
         para(us, ue1, 0.0, 0.0); // абзац тоже сбрасываем: отступ/интервал наследуются от соседа при Enter
         if let Some((first_le, last_ls)) = fence {
@@ -639,6 +722,7 @@ fn restyle(full: bool) {
             continue;
         }
         if is_rule(&text[us..ue]) { // линию рисует decorate; высоту задаёт первый символ (как у таблиц)
+            tspan.push((us, ue)); // перестилизована: validate её не трогает
             if !show { fmt(us, ue, T_TINY); fmt(us, us + 1, T_ROW); }
             continue;
         }
@@ -683,7 +767,7 @@ fn restyle(full: bool) {
         under(&text, body, ue, show);
         math(&text, body, ue, show);
         if let Some(m) = list_marker(&text, us, ue) { // висячий отступ по реальной ширине "- " / "1. " и интервал между пунктами
-            para(us, ue1, (pos(m).0 - pos(us).0) as f32 * 72.0 / dpi, 3.0);
+            para(us, ue1, (pos(m).0 - pos(us).0) as f32 * 72.0 / dpi, LIST_GAP);
         }
     }
     { // свёрнутые разделы скрываются после перекраски блоков (она сбрасывает формат); до освобождения диапазона RNG: fmt работает через него (без этого был вызов по нулевому указателю и вылет)
@@ -693,7 +777,7 @@ fn restyle(full: bool) {
     }
     c0(RNG.swap(0, Relaxed), 2);
     if let Some(b) = &tb { tb_free(rich, b); }
-    *FENCES.lock().unwrap() = units(&text, &st).into_iter().filter(|u| u.2.is_some()).map(|u| (u.0, u.1)).collect();
+    if !same { *FENCES.lock().unwrap() = units(&lines_of(&text), &st).into_iter().filter(|u| u.2.is_some()).map(|u| (u.0, u.1)).collect(); }
     *prev = (text, lo, hi, st);
     drop(prev); // отпускаем до Unfreeze: перерисовка зовёт decorate, а он при занятом замке ничего не рисует
     send(EM_SETMODIFY, was_modified as usize, 0);
@@ -719,12 +803,20 @@ fn restyle(full: bool) {
     BLINK.store(true, Relaxed); // после правки каретка сразу видна
     // Оверлей рисуется только в области, которую перерисовал RichEdit, поэтому полная инвалидация (дёргала весь экран при каждой букве и клике) не нужна:
     // перерисовываем группу таблиц (ширины столбцов у всех строк общие) и строки старого/нового выделения (у них меняется показ разметки).
+    // Формат строк рядом (маркеры списка) RichEdit при Unfreeze перерисовывает единым куском от верхней до нижней изменённой строки - вместе с таблицей между ними (кадр "очищено - нарисовано").
+    // Если ничего не сдвинулось (высота документа та же) и строку таблицы мы не трогали, её пиксели на экране верны: снимаем с неё перерисовку.
+    for (&(a, _), &y0) in trows.iter().zip(&ys) { // строка не менялась и не сдвинулась: пиксели на экране верны
+        if tspan.iter().any(|t| t.0 == a) || pos(a).1 != y0 { continue; }
+        let r = [0, y0, 32767, line_rect(a)[3]];
+        if r[3] > y0 && y0 < rc[3] { unsafe { ValidateRect(rich, &r); } }
+    }
     if full { unsafe { InvalidateRect(rich, null(), 0); } } else {
         // Отдельные прямоугольники: строки нового выделения, строки старого и каждая перестилизованная строка таблицы. Общая оболочка от старой каретки до новой
         // перерисовывала всё между ними (несколько строк таблицы или таблицу целиком при клике за её пределами).
         let rr = |a: usize, b: usize| [0, pos(a.min(n)).1, 32767, line_rect(b.min(n))[3]];
         let mut inv = vec![rr(lo, hi), rr(plo, phi)];
         for &(a, b) in &tspan { inv.push(rr(a, b)); }
+        if moved { inv.push([0, (pos(lo.min(plo).min(n)).1 - 2).max(0), 32767, rc[3]]); }
         for r in inv { unsafe { InvalidateRect(rich, &r, 0); } }
     }
     undo_ctl(TOM_RESUME);
@@ -757,7 +849,7 @@ fn cell_key() -> usize {
     let (t, c) = (&p.0, (sel()[0].max(0) as usize).min(p.0.len()));
     let ps = pstart(&t, c);
     if cells(t, ps, eol(t, ps)).is_none() { return 0; }
-    ps * 64 + t[ps..c].iter().filter(|&&x| x == 124).count().min(62) + 1
+    ps * 64 + (ps..c).filter(|&i| is_pipe(t, i)).count().min(62) + 1
 }
 fn update() {
     if IN_RESTYLE.load(Relaxed) { return; }
@@ -833,8 +925,8 @@ fn act_cell(t: &[u16], a: usize, e: usize, lo: usize) -> Option<usize> {
 }
 // Номер ячейки строки [a,e) для позиции p: число "|" левее неё минус первый; правее последнего "|" - последняя ячейка.
 fn cell_of(t: &[u16], a: usize, e: usize, p: usize) -> usize {
-    let pipes = |r: &[u16]| r.iter().filter(|&&c| c == 124).count();
-    pipes(&t[a..p]).saturating_sub(1).min(pipes(&t[a..e]).saturating_sub(2))
+    let pipes = |to: usize| (a..to).filter(|&i| is_pipe(t, i)).count();
+    pipes(p).saturating_sub(1).min(pipes(e).saturating_sub(2))
 }
 // Выделение, накрывающее несколько ячеек одной таблицы, - прямоугольник ячеек (как в Word), а не подряд идущий текст: иначе при протяжке в третьем столбце закрашивался и первый.
 // Возвращает (строки от, до, столбцы от, до). Конец выделения в начале строки (тройной клик) относим к концу предыдущей.
@@ -849,7 +941,7 @@ fn sel_block(t: &[u16], rows: &[(usize, usize, bool)], lo: usize, hi: usize) -> 
 fn raw_range(t: &[u16], c: &[u16], lo: usize) -> (usize, usize) {
     let s = (c.as_ptr() as usize - t.as_ptr() as usize) / 2;
     let e = s + c.len();
-    let l = lo.clamp(t[..s].iter().rposition(|&x| x == 124).map_or(0, |i| i + 1), (e..t.len()).find(|&i| t[i] == 124).unwrap_or(t.len()));
+    let l = lo.clamp((0..s).rev().find(|&i| is_pipe(t, i)).map_or(0, |i| i + 1), (e..t.len()).find(|&i| is_pipe(t, i)).unwrap_or(t.len()));
     (s.min(l), e.max(l))
 }
 // Активная ячейка показывает исходный текст (как строка с кареткой в обычном тексте), но "<br>" не виден: он только переносит строку.
@@ -898,9 +990,15 @@ fn fit(ws: &mut [i32], avail: i32) {
     for x in ws.iter_mut().filter(|x| **x > share) { *x = ((*x as i64 * (avail - small).max(avail / 2) as i64 / big as i64) as i32).max(share / 2); }
 }
 // Раскладка группы с абзацем ps (кэш в b.grp): ширины столбцов и число строк текста у каждой строки таблицы.
+static TFIT: Mutex<Vec<(u64, Grp)>> = Mutex::new(Vec::new());
 fn table_fit(b: &mut Tb, t: &[u16], ps: usize, av: i32) {
     if b.grp.as_ref().is_some_and(|g| g.0.iter().any(|r| r.0 == ps)) { return; }
     let rows = table_group(t, ps);
+    // Раскладка (замеры текста GDI по каждому прогону каждой ячейки) считалась заново при каждом WM_PAINT, в том числе на каждой полоске при прокрутке: отсюда дёрганье, когда в кадр входит таблица.
+    // Результат зависит только от текста группы, ширины, размера шрифта и ячейки с кареткой, поэтому помним последние раскладки (память - несколько чисел на таблицу).
+    let (first, last) = (rows[0].0, rows[rows.len() - 1].1);
+    let tkey = t[first..last.min(t.len())].iter().fold(first as u64 ^ (av as u64) << 20 ^ (b.px as u64) << 40 ^ DSEL.load(Relaxed) as u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01B3)) ^ if (first..=last).contains(&b.lo) { (b.lo as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) } else { 0 };
+    if let Some(g) = TFIT.lock().unwrap().iter().find(|g| g.0 == tkey) { b.grp = Some(g.1.clone()); return; }
     let parsed: Vec<Vec<Vec<Vec<Run>>>> = rows.iter().enumerate().map(|(k, &(a, e, sep))| if sep { vec![] } else { let h = rows.get(k + 1).is_some_and(|r| r.2); cells(t, a, e).unwrap().iter().map(|c| cell_lines(c, h)).collect() }).collect();
     let mut ws: Vec<i32> = vec![];
     for r in &parsed {
@@ -923,6 +1021,9 @@ fn table_fit(b: &mut Tb, t: &[u16], ps: usize, av: i32) {
         nl.push(n);
     }
     b.grp = Some((rows, ws, nl));
+    let mut c = TFIT.lock().unwrap();
+    if c.len() >= 24 { c.remove(0); } // самые старые раскладки уходят
+    c.push((tkey, b.grp.clone().unwrap()));
 }
 // X-смещение символа p внутри строки из прогонов (для подсветки)
 fn run_x(b: &mut Tb, ln: &[Run], mut p: usize) -> i32 {
@@ -1069,20 +1170,28 @@ fn tint(dc: isize, m: isize, r: [i32; 4], c: u32, a: u32) {
     rect(m, 0, 0, 1, 1, c);
     unsafe { AlphaBlend(dc, r[0], r[1], r[2] - r[0], r[3] - r[1], m, 0, 0, 1, 1, a << 16); } // BLENDFUNCTION: SourceConstantAlpha в третьем байте
 }
+// Высота строки таблицы в самом конце файла: следующей строки нет и измерить не по чему (прежние 20 px уводили нижнюю линию за край строки).
+// Считаем так же, как restyle задаёт высоту: строки текста + поля; разделитель - тонкий (около 3 px при 96 dpi).
+fn last_row_h(h: isize, b: &mut Tb, t: &[u16], ps: usize, av: i32) -> i32 {
+    table_fit(b, t, ps, av); // раскладка из кэша, повторных замеров нет
+    let Some((sep, n)) = b.grp.as_ref().and_then(|g| g.0.iter().position(|r| r.0 == ps).map(|k| (g.0[k].2, g.2[k] as i32))) else { return 20 };
+    if sep { px(h, 3) } else { n * tsize(b, 0, &[65, 103])[1] + 2 * b.vpad }
+}
 fn decorate(h: isize, up: [i32; 4], rg: isize) { // up - область, которую только что перерисовал RichEdit: вне неё экран не трогаем
     let (Ok(prev), Ok(fences)) = (PREV.try_lock(), FENCES.try_lock()) else { return }; // идёт перестилизация: рисовать нечего
     let (t, lo, hi) = (&prev.0, prev.1, prev.2);
     let mut rc = [0i32; 4];
     unsafe { GetClientRect(h, &mut rc); }
-    if rc[2] <= 0 || rc[3] <= 0 { return; }
+    let up = [up[0].max(0), up[1].max(0), up[2].min(rc[2]), up[3].min(rc[3])]; // буфер - только область обновления: мигание каретки и полоска прокрутки не копируют всё окно
+    if up[2] <= up[0] || up[3] <= up[1] { return; }
     let (dl, dh) = if DSEL.load(Relaxed) { (DLO.load(Relaxed), DHI.load(Relaxed)) } else { (lo, hi) };
     let mut tb = tb_new(h, dl);
     tb.hi = dh; // выделение: ячейки таблицы красят его сами (текст строки скрыт)
     let (sdc, av) = (tb.dc, avail(h)); // оконный DC из tb_new - и источник, и приёмник
     // Двойная буферизация: копия экрана + наши фигуры собираются в памяти и уходят одним BitBlt: нет кадров "стёрли - дорисовали" (чекбоксы, таблицы).
-    let (dc, tm, mem_bm, tbm) = unsafe { (CreateCompatibleDC(sdc), CreateCompatibleDC(sdc), CreateCompatibleBitmap(sdc, rc[2], rc[3]), CreateCompatibleBitmap(sdc, 1, 1)) };
+    let (dc, tm, mem_bm, tbm) = unsafe { (CreateCompatibleDC(sdc), CreateCompatibleDC(sdc), CreateCompatibleBitmap(sdc, up[2] - up[0], up[3] - up[1]), CreateCompatibleBitmap(sdc, 1, 1)) };
     let (old_bm, old_tbm) = unsafe { (SelectObject(dc, mem_bm), SelectObject(tm, tbm)) };
-    unsafe { BitBlt(dc, 0, 0, rc[2], rc[3], sdc, 0, 0, 0x00CC_0020); SelectClipRgn(dc, rg); } // клип по точной области обновления: между разрозненными областями заливка не копится
+    unsafe { SetViewportOrgEx(dc, -up[0], -up[1], null_mut()); BitBlt(dc, up[0], up[1], up[2] - up[0], up[3] - up[1], sdc, up[0], up[1], 0x00CC_0020); OffsetRgn(rg, -up[0], -up[1]); SelectClipRgn(dc, rg); } // рисуем в координатах клиента: начало буфера сдвинуто, регион клипа - в координатах устройства // клип по точной области обновления: между разрозненными областями заливка не копится
     tb.dc = dc;
     // Прокрутка двигает уже нарисованные пиксели вместе с оверлеем; прямоугольник своей каретки сдвигаем так же.
     let mut sp = [0i32; 2];
@@ -1105,9 +1214,11 @@ fn decorate(h: isize, up: [i32; 4], rg: isize) { // up - область, кот�
         let pe = eol(t, ps);
         let here = READ.load(Relaxed) || lo <= pe && hi >= ps;
         let im = if ci == ps { img_ref(t, ps, pe).and_then(|(tg, rw, rh)| img_find(&tg).and_then(|p| img_load(&p, av, rw, rh))) } else { None };
-        let lh0 = if nx > 0 { pos(nx as usize).1 - y } else if let Some(i) = &im { img_lh(h, here, i.1) } else { 20 };
+        let lh0 = if nx > 0 { pos(nx as usize).1 - y } else if let Some(i) = &im { img_lh(h, here, i.1) } else if ci == ps && cells(t, ps, pe).is_some() { last_row_h(h, &mut tb, t, ps, av) } else { 20 };
         if lh0 <= 0 { line += 1; continue; } // строка скрыта (свёрнутый раздел)
         let lh = lh0.max(8);
+        // Высота без добавленного интервала списка (он только под последней строкой пункта): маркер и чекбокс не съезжают вниз.
+        let gl = if nx > 0 && nx as usize > pe && list_marker(t, ps, pe).is_some() { lh - ((LIST_GAP - 3.0) * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 72.0) as i32 } else { lh };
         if y >= up[3].min(rc[3]) { break; }
         if y + lh <= up[1] { line += 1; continue; }
         let k = fences.partition_point(|f| f.0 <= ps);
@@ -1126,15 +1237,15 @@ fn decorate(h: isize, up: [i32; 4], rg: isize) { // up - область, кот�
             unsafe { SelectObject(tm, bm); AlphaBlend(dc, x, iy, iw, ih, tm, 0, 0, iw, ih, 0x01FF_0000); SelectObject(tm, tbm); } // AC_SRC_ALPHA, прозрачность 255
         }
         if let Some(c) = row { // строки таблицы рисуются и при каретке в них (правка на месте); исключение - сырой разделитель
-            if !(here && is_sep(&c)) { table_fit(&mut tb, t, ps, av); row_draw(&mut tb, dc, t, ps, x, y, if pe + 1 < t.len() { pos(pe + 1).1 - y } else { lh }); }
+            if !(here && is_sep(&c)) { table_fit(&mut tb, t, ps, av); row_draw(&mut tb, dc, t, ps, x, y, if pe + 1 < t.len() { pos(pe + 1).1 - y } else { lh0 }); }
         } else if !here && !code {
             if ci == ps && is_rule(&t[ps..pe]) { rect(dc, x, y + lh / 2, rc[2] - x - 8, 1, th(4)); }
             else if t[ps..pe].starts_with(&[62, 32]) { rect(dc, x - 9, y, 3, lh, callout(t, ps).map_or(th(3), |c| co_color(c.0))); }
             else if ci == ps && let Some(mk) = task_at(t, ps, pe) {
                 let ((x1, _), (x2, _)) = (pos(mk + 2), pos(mk + 5));
-                let side = (x2 - x1).min(lh - 6).clamp(12, 16);
-                let (bx, by) = (x1 + (x2 - x1 - side) / 2, y + (lh - side) / 2);
-                rect(dc, x1, y, x2 - x1, lh, th(0));
+                let side = (x2 - x1).min(gl - 6).clamp(12, 16);
+                let (bx, by) = (x1 + (x2 - x1 - side) / 2, y + (gl - side) / 2);
+                rect(dc, x1, y, x2 - x1, gl, th(0));
                 if t[mk + 3] == 32 { // пустой: рамка в 1 px
                     let bc = mix(th(1), th(0), if DARK.load(Relaxed) { 40 } else { 30 });
                     for (rx, ry, rw, rh) in [(bx, by, side, 1), (bx, by + side - 1, side, 1), (bx, by, 1, side), (bx + side - 1, by, 1, side)] { rect(dc, rx, ry, rw, rh, bc); }
@@ -1145,8 +1256,8 @@ fn decorate(h: isize, up: [i32; 4], rg: isize) { // up - область, кот�
             } else if ci == ps && list_marker(t, ps, pe).is_some_and(|m| matches!(t[m - 2], 42 | 43)) { // "*" и "+" заменяем фигурой по глубине вложенности; "-" остаётся обычным тире
                 let mk = m_at(t, ps);
                 let (x1, x2) = (pos(mk).0, pos(mk + 1).0);
-                rect(dc, x1, y, x2 - x1, lh, th(0));
-                bullet(dc, (mk - ps).div_ceil(4) % 3, (x1 + x2) / 2, y + lh * 56 / 100, (tb.px * 3 / 10).max(4), th(1));
+                rect(dc, x1, y, x2 - x1, gl, th(0));
+                bullet(dc, (mk - ps).div_ceil(4) % 3, (x1 + x2) / 2, y + gl * 56 / 100, (tb.px * 3 / 10).max(4), th(1));
             }
         }
         line += 1;
@@ -1241,12 +1352,27 @@ fn entities(s: &str) -> String {
     }
     o + r
 }
+// Ссылки из описаний YouTube идут через youtube.com/redirect: настоящий адрес лежит в параметре q=.
+fn unredirect(h: &str) -> String {
+    h.strip_prefix("https://www.youtube.com/redirect?").and_then(|a| a.split('&').find_map(|p| p.strip_prefix("q="))).map(pct_dec)
+        .filter(|u| u.starts_with("http") && !u.contains(char::is_control)).unwrap_or_else(|| h.to_string())
+}
 enum Tok { Text(String), Open(String, Vec<(String, String)>), Close(String) }
 fn tokens(h: &str) -> Vec<Tok> {
     let (b, mut v, mut i) = (h.as_bytes(), vec![], 0);
-    let mut st: Vec<(String, Option<String>)> = vec![]; // открытые теги: (имя, замена). <div role="heading" aria-level="2"> (Google, чаты) = <h2>
+    let mut st: Vec<(String, Option<String>, bool)> = vec![]; // открытые теги: (имя, замена, переносы значимы). <div role="heading" aria-level="2"> (Google, чаты) = <h2>
     while i < b.len() {
-        if b[i] != b'<' { let e = h[i..].find('<').map_or(b.len(), |x| i + x); v.push(Tok::Text(entities(&h[i..e]))); i = e; continue; }
+        if b[i] != b'<' {
+            let e = h[i..].find('<').map_or(b.len(), |x| i + x);
+            let s = entities(&h[i..e]);
+            i = e;
+            if !st.last().is_some_and(|x| x.2) { v.push(Tok::Text(s)); continue; }
+            for (k, l) in s.split('\n').enumerate() { // white-space: pre-wrap (описания YouTube, чаты): перенос в тексте виден как <br>
+                if k > 0 { v.push(Tok::Open("br".into(), vec![])); }
+                if !l.is_empty() { v.push(Tok::Text(l.into())); }
+            }
+            continue;
+        }
         if h[i..].starts_with("<!--") { i = h[i..].find("-->").map_or(b.len(), |x| i + x + 3); continue; }
         let (mut e, mut q) = (i + 1, 0u8); // конец тега: первый '>' вне кавычек
         while e < b.len() && (b[e] != b'>' || q != 0) { if q == 0 && (b[e] == b'"' || b[e] == b'\'') { q = b[e]; } else if b[e] == q { q = 0; } e += 1; }
@@ -1274,7 +1400,11 @@ fn tokens(h: &str) -> Vec<Tok> {
         }
         let name = inner[..nend].to_lowercase();
         let heading = at.iter().any(|x| x.0 == "role" && x.1 == "heading").then(|| format!("h{}", at.iter().find(|x| x.0 == "aria-level").and_then(|x| x.1.parse::<u8>().ok()).unwrap_or(2).clamp(1, 6)));
-        if !(matches!(name.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr") || inner.ends_with('/')) { st.push((name.clone(), heading.clone())); }
+        if !(matches!(name.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr") || inner.ends_with('/')) { // Свой white-space из style (Chrome вписывает его при копировании) или класса (Firefox стили не вписывает), иначе как у родителя.
+            let own = at.iter().find(|x| x.0 == "style").and_then(|x| x.1.split(';').rev().find_map(|d| d.split_once(':').filter(|d| matches!(d.0.trim(), "white-space" | "white-space-collapse")).map(|d| { let v = d.1.trim(); v.starts_with("pre") || v == "break-spaces" })));
+            let pre = own.unwrap_or_else(|| at.iter().any(|x| x.0 == "class" && x.1.contains("pre-wrap")) || st.last().is_some_and(|x| x.2));
+            st.push((name.clone(), heading.clone(), pre));
+        }
         v.push(Tok::Open(heading.unwrap_or(name), at));
     }
     v
@@ -1322,6 +1452,7 @@ impl Md {
             match &t {
                 Tok::Text(s) if self.ann => tex.push_str(s),
                 Tok::Open(n, a) if n == "annotation" && a.iter().any(|x| x.0 == "encoding" && x.1.contains("tex")) => self.ann = true,
+                Tok::Open(n, _) if n == "br" && self.ann => tex.push(' '),
                 Tok::Close(n) if n == "annotation" => self.ann = false,
                 Tok::Close(n) if n == "math" => {
                     let (d, x) = (*disp, tex.trim().to_string());
@@ -1397,7 +1528,7 @@ impl Md {
             }
             "b" | "strong" => self.begin("**"), "i" | "em" => self.begin("*"), "del" | "s" | "strike" => self.begin("~~"), "u" => self.begin("<u>"), "code" | "kbd" => self.begin("`"),
             "a" => {
-                let h = attr("href").filter(|h| !h.starts_with('#') && !h.to_lowercase().starts_with("javascript:")).map(|h| h.replace(' ', "%20").replace('(', "%28").replace(')', "%29"));
+                let h = attr("href").filter(|h| !h.starts_with('#') && !h.to_lowercase().starts_with("javascript:")).map(|h| unredirect(h).replace(' ', "%20").replace('(', "%28").replace(')', "%29"));
                 if h.is_some() { self.begin("["); }
                 self.links.push(h);
             }
@@ -1565,7 +1696,7 @@ fn cell_click(h: isize, ps: usize, p: [i32; 2], r: [i32; 2]) -> bool {
 // Строка таблицы под точкой клиентских координат (начало абзаца) и позиция символа под ней.
 fn row_at(h: isize, p: [i32; 2]) -> (usize, Option<usize>) {
     let ci = unsafe { SendMessageW(h, EM_CHARFROMPOS, 0, [p[0], p[1]].as_ptr() as isize) }.max(0) as usize;
-    let ps = PREV.try_lock().ok().and_then(|pr| { let t = &pr.0; let ps = pstart(t, ci); cells(t, ps, eol(t, ps)).map(|_| ps) });
+    let ps = PREV.try_lock().ok().and_then(|pr| { let t = &pr.0; let ps = pstart(t, ci); cells(t, ps, eol(t, ps)).filter(|_| !in_code(ps)).map(|_| ps) });
     (ci, ps)
 }
 // Выделение мышью в таблице: клик ставит каретку в ячейку, протяжка тянет выделение от неё по исходному тексту (скрытые строки RichEdit сам по мыши не выделит), двойной щелчок выделяет текст ячейки.
@@ -1631,14 +1762,20 @@ fn checklist() {
     let ps = pstart(&t, r[0].max(0) as usize);
     let pe = eol(&t, (r[1].max(0) as usize).max(ps).min(t.len()));
     let o = String::from_utf16_lossy(&t[ps..pe]);
-    let n = o.split('\r').map(|l| l.strip_prefix("- [ ] ").or(l.strip_prefix("- [x] ")).map_or(format!("- [ ] {l}"), str::to_string)).collect::<Vec<_>>().join("\n");
+    let n = o.split('\r').map(|l| {
+        let body = l.trim_start_matches(' ');
+        let (ind, bare) = (&l[..l.len() - body.len()], ["- ", "* ", "+ "].iter().find_map(|p| body.strip_prefix(p)));
+        match bare.and_then(|b| ["[ ] ", "[x] ", "[X] "].iter().find_map(|p| b.strip_prefix(p))) { Some(r) => format!("{ind}{r}"), None => format!("{ind}- [ ] {}", bare.unwrap_or(body)) } // маркер "- " заменяется, а не удваивается
+    }).collect::<Vec<_>>().join("\n");
     set_sel(ps, pe); insert(&n); set_sel(ps, ps + n.encode_utf16().count());
 }
+// Абзац внутри блока ```: там "| a |" - обычный код.
+fn in_code(ps: usize) -> bool { FENCES.try_lock().is_ok_and(|f| f.iter().any(|b| (b.0..=b.1).contains(&ps))) }
 fn in_table_row() -> bool {
     let Ok(p) = PREV.try_lock() else { return false };
     let c = (sel()[0].max(0) as usize).min(p.0.len());
     let ps = pstart(&p.0, c);
-    cells(&p.0, ps, eol(&p.0, ps)).is_some()
+    !in_code(ps) && cells(&p.0, ps, eol(&p.0, ps)).is_some()
 }
 // Структура таблицы: группа строк заменяется одним EM_REPLACESEL (один шаг Ctrl+Z, одна перестилизация). col: добавить колонку (иначе строку ниже строки с кареткой;
 // из шапки - ниже разделителя). Каретка после правки встаёт в новую пустую ячейку.
@@ -1696,7 +1833,12 @@ fn table_enter() -> bool {
         })
     });
     o.is_some_and(|(pos, row, caret)| {
-        let at = if let Some(r) = row { send(EM_EXSETSEL, 0, [pos as i32; 2].as_ptr() as isize); insert(&r); caret } else { pos };
+        let at = if let Some(r) = row {
+            send(EM_SETEVENTMASK, 0, 0); // без событий: иначе clamp_row_caret уводит каретку из конца строки за "|" внутрь, и новая строка разрывает старую (колонки росли с каждым Enter)
+            set_sel(pos, pos);
+            send(EM_SETEVENTMASK, 0, ENM_EVENTS);
+            insert(&r); caret
+        } else { pos };
         send(EM_EXSETSEL, 0, [at as i32; 2].as_ptr() as isize);
         true
     })
@@ -1714,7 +1856,7 @@ fn img_menu(c: [i32; 2], ps: usize, pe: usize, path: PathBuf) {
             1 => { ShellExecuteW(0, w("open").as_ptr(), w(&path.to_string_lossy()).as_ptr(), null(), null(), 1); }
             2 => { ShellExecuteW(0, w("open").as_ptr(), w("explorer.exe").as_ptr(), w(&format!("/select,\"{}\"", path.display())).as_ptr(), null(), 1); }
             3 => {
-                if !recycle(&path) { return; }
+                if !recycle(&path, &[]) { return; }
                 img_clear();
                 send(EM_EXSETSEL, 0, [ps as i32, pe as i32 + 1].as_ptr() as isize); // строка ссылки вместе с переводом строки
                 insert("");
@@ -1734,7 +1876,7 @@ fn ctx_menu(h: isize, lp: isize) {
     let s = sel();
     let (lo, hi) = (s[0].min(s[1]), s[0].max(s[1]));
     let ci = if kb { lo } else { unsafe { SendMessageW(h, EM_CHARFROMPOS, 0, p.as_mut_ptr() as isize) }.max(0) as i32 };
-    let tbl = if kb { in_table_row() } else { PREV.try_lock().ok().is_some_and(|pr| { let ps = pstart(&pr.0, ci as usize); cells(&pr.0, ps, eol(&pr.0, ps)).is_some() }) };
+    let tbl = if kb { in_table_row() } else { PREV.try_lock().ok().is_some_and(|pr| { let ps = pstart(&pr.0, ci as usize); !in_code(ps) && cells(&pr.0, ps, eol(&pr.0, ps)).is_some() }) };
     if !kb { // клик вне выделения: каретка под курсор (в таблице - в ячейку). Строка таблицы скрыта (1 пт): "внутри выделения" там проверяем по позиции в тексте ячейки, иначе выделение сбрасывалось и "Копировать" было недоступно
         let ps = PREV.try_lock().ok().map_or(0, |pr| pstart(&pr.0, ci as usize));
         let (x, y) = pos(ps);
@@ -1784,7 +1926,7 @@ fn img_ref(t: &[u16], ps: usize, pe: usize) -> Option<(String, i32, i32)> {
         let r = s.strip_prefix("![")?.strip_suffix(')')?;
         let (a, b) = r.split_once("](")?;
         let b = b.trim();
-        (pct_dec(if let Some(q) = b.strip_prefix('<') { q.split('>').next()? } else { b.split(' ').next()? }), a.to_string())
+        (pct_dec(if let Some(q) = b.strip_prefix('<') { q.split('>').next()? } else { b.split(" \"").next()?.split(" '").next()? }), a.to_string()) // без <>: путь может содержать пробелы, отсекается только подпись ![](путь "подпись")
     };
     let tg = tg.split('#').next()?.trim().replace('\\', "/");
     if tg.starts_with("http") || !IMG_EXT.contains(&tg.rsplit('.').next()?.to_lowercase().as_str()) { return None; }
@@ -1889,7 +2031,9 @@ fn img_load(p: &Path, maxw: i32, rw: i32, rh: i32) -> Option<(i32, i32, isize)> 
         let _ = ok;
     }
     let mut c = IMGS.lock().unwrap();
-    if c.len() > 48 { for (_, b) in c.drain() { if b.2 != 0 { unsafe { DeleteObject(b.2); } } } } // shortcut: кэш сбрасывается целиком, а не по LRU; при смене ширины окна картинки перерисуются заново
+    let old: Vec<_> = c.keys().filter(|k| k.0 == key.0 && k.1[1..] == key.1[1..] && k.1[0] != key.1[0]).cloned().collect(); // тот же файл при другой ширине окна: старый битмап уже не нужен
+    for k in old { if let Some(b) = c.remove(&k) { if b.2 != 0 { unsafe { DeleteObject(b.2); } } } }
+    if c.len() > 48 || c.values().map(|b| b.0 as i64 * b.1 as i64 * 4).sum::<i64>() > 64 << 20 { for (_, b) in c.drain() { if b.2 != 0 { unsafe { DeleteObject(b.2); } } } } // shortcut: кэш сбрасывается целиком, а не по LRU; при смене ширины окна картинки перерисуются заново
     c.insert(key, res);
     (res.2 != 0).then_some(res)
 }
@@ -1946,7 +2090,7 @@ fn relink(old: &Path, new: &Path) {
             if p.extension().is_none_or(|x| !x.eq_ignore_ascii_case("md")) { continue; }
             let Ok(txt) = std::fs::read_to_string(&p) else { continue };
             let out = edit_between(&edit_between(&txt, "[[", "]]", &wiki), "](", ")", &link);
-            if out != txt && std::fs::write(&p, &out).is_ok() && cur.as_ref() == Some(&p) { *CUR.lock().unwrap() = None; open_file(p); }
+            if out != txt && write_atomic(&p, out.as_bytes()).is_ok() && cur.as_ref() == Some(&p) { load(p); }
         }
     }
     img_clear();
@@ -2185,8 +2329,7 @@ fn title_commit() {
     let new = old.with_file_name(format!("{name}.{}", old.extension().unwrap_or_default().to_string_lossy()));
     if name.is_empty() || new == old { return title_text(); }
     if new.exists() && new.to_string_lossy().to_lowercase() != old.to_string_lossy().to_lowercase() { title_text(); return set_title("такое имя уже есть"); } // смена только регистра - допустима
-    if send(EM_GETMODIFY, 0, 0) != 0 { save_file(); }
-    if std::fs::rename(&old, &new).is_err() { return title_text(); }
+    if !flush() || std::fs::rename(&old, &new).is_err() { return title_text(); }
     *CUR.lock().unwrap() = Some(new.clone()); // до перечитывания дерева: выбор нового узла тогда не перечитает файл
     relink(&old, &new);
     let it = find_item(tmsg(0x110A, 0, 0), &old); // узел правим на месте: перечитывание дерева роняло выбор и оставляло старое имя
@@ -2302,6 +2445,23 @@ fn tree_select(h: isize, p: &std::path::Path) {
     while c != 0 { if node_path(c).as_deref() == Some(p) { tmsg(0x110B, 9, c); return; } c = tmsg(0x110A, 1, c); } // TVGN_NEXT / TVM_SELECTITEM(TVGN_CARET)
 }
 // Уведомления дерева: раскрытие папки подгружает содержимое, выбор заметки открывает её, Del - в корзину.
+// NM_CUSTOMDRAW дерева: выбранный узел, пока фокус не в дереве, красится слабым цветом на всю строку (родная неактивная подсветка в тёмной теме почти не видна).
+// Смещения NMTVCUSTOMDRAW на x64: стадия +24, hdc +32, rc +40, состояние +64. Состояние без CDIS_SELECTED - дерево само подсветку не рисует.
+fn tree_draw(lp: isize) -> Option<isize> {
+    unsafe {
+        let b = lp as *mut u8;
+        if *(b.add(16) as *const u32) != 0xFFFF_FFF4 { return None; }
+        let (t, stage) = (TREE.load(Relaxed), *(b.add(24) as *const u32));
+        if stage == 1 { return Some(0x20); } // CDRF_NOTIFYITEMDRAW
+        // Текущая заметка без фокуса (у дерева нет SHOWSELALWAYS, своё выделение тема не рисует): бледная полоса и фон подписи. Заливка до элемента может быть стёрта темой, фон текста - нет.
+        if stage != 0x10001 || *(b.add(56) as *const isize) != SendMessageW(t, 0x110A, 9, 0) || GetFocus() == t { return Some(0); }
+        let (rc, mut cr, c) = (*(b.add(40) as *const [i32; 4]), [0i32; 4], if DARK.load(Relaxed) { mix(th(2), 0xFFFFFF, 15) } else { mix(th(2), 0, 15) });
+        GetClientRect(t, &mut cr);
+        rect(*(b.add(32) as *const isize), 0, rc[1], cr[2], rc[3] - rc[1], c);
+        *(b.add(84) as *mut u32) = c; // clrTextBk
+        Some(2) // CDRF_NEWFONT
+    }
+}
 fn tree_notify(lp: isize) {
     let n = unsafe { &*(lp as *const NmTv) };
     match n.hdr.code {
@@ -2317,18 +2477,27 @@ fn tree_notify(lp: isize) {
             let it = unsafe { &*((lp as *const isize).add(3) as *const [isize; 7]) };
             if it[3] != 0 { let s = unsafe { let q = it[3] as *const u16; String::from_utf16_lossy(std::slice::from_raw_parts(q, (0..).take_while(|&i| *q.add(i) != 0).count())) }; tree_rename(it[1], &s); }
         }
+        0xFFFF_FE38 | 0xFFFF_FE37 => { let h = n.new[1]; if node_path(h).is_some_and(|p| p.is_file()) { DRAGR.store(n.hdr.code == 0xFFFF_FE37, Relaxed); DRAGF.store(h, Relaxed); unsafe { SetCapture(MAIN.load(Relaxed)); } } } // TVN_BEGINDRAGW / TVN_BEGINRDRAGW: мышь забирает главное окно (WM_MOUSEMOVE/WM_LBUTTONUP)
+        0xFFFF_FE64 if unsafe { GetKeyState(0x11) < 0 && matches!(*((lp as *const u8).add(24) as *const u16), 0x58 | 0x43 | 0x56) } => match unsafe { *((lp as *const u8).add(24) as *const u16) } { 0x58 => tree_copy(true), 0x43 => tree_copy(false), _ => tree_paste(target_dir().1) }, // Ctrl+X / C / V
         0xFFFF_FFFB => tree_menu(), // NM_RCLICK
         _ => {}
     }
 }
 // ----- Файлы -----
 fn open_file(p: PathBuf) {
-    if CUR.lock().unwrap().as_ref() == Some(&p) { return; }
-    if send(EM_GETMODIFY, 0, 0) != 0 { save_file(); }
-    let txt = std::fs::read(&p).unwrap_or_default();
+    if CUR.lock().unwrap().as_ref() != Some(&p) && flush() { load(p); }
+}
+// Читает файл в редактор без сохранения прежнего текста. Ошибка чтения или не UTF-8: ничего не меняется, иначе автосохранение затёрло бы файл пустотой или знаками "�".
+fn load(p: PathBuf) {
+    let read = std::fs::read(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(vec![]) } else { Err(e) }); // нет файла (новое имя в командной строке) - пустая заметка
+    let txt = match read.map(String::from_utf8) {
+        Ok(Ok(t)) => t,
+        r => return error_box(&format!("Не удалось открыть «{}»: {}", p.display(), r.map_or_else(|e| e.to_string(), |_| "файл не в кодировке UTF-8".into()))),
+    };
+    MTIME.store(mtime(&p), Relaxed);
     *CUR.lock().unwrap() = Some(p);
     send(EM_SETEVENTMASK, 0, 0); // загрузка не должна запускать стилизацию по EN_CHANGE: ниже одна полная
-    set_editor_text(String::from_utf8_lossy(&txt).trim_start_matches('\u{FEFF}'));
+    set_editor_text(txt.trim_start_matches('\u{FEFF}'));
     send(EM_SETMODIFY, 0, 0);
     send(0xCD, 0, 0); // EM_EMPTYUNDOBUFFER: Ctrl+Z не заходит в предыдущую заметку
     *PREV.lock().unwrap() = (vec![], 0, 0, vec![]);
@@ -2359,19 +2528,27 @@ fn create_note(daily: bool) {
     unsafe { SetFocus(RICH.load(Relaxed)); }
 }
 // Удаление в корзину (с возможностью вернуть): свой вопрос, затем SHFileOperationW FO_DELETE + FOF_ALLOWUNDO | FOF_NOCONFIRMATION. true - удалено.
-fn recycle(p: &Path) -> bool {
-    let q = format!("Удалить «{}» в корзину?", p.file_name().unwrap_or_default().to_string_lossy());
+fn recycle(p: &Path, extra: &[PathBuf]) -> bool {
+    let q = format!("Удалить «{}» в корзину?{}", p.file_name().unwrap_or_default().to_string_lossy(), if extra.is_empty() { String::new() } else { format!("\nВместе с вложениями: {}", extra.len()) });
     if unsafe { MessageBoxW(MAIN.load(Relaxed), w(&q).as_ptr(), w("Jot").as_ptr(), 0x24) } != 6 { return false; } // MB_YESNO | MB_ICONQUESTION, IDYES
-    let mut from: Vec<u16> = p.to_string_lossy().encode_utf16().collect();
-    from.extend([0, 0]);
-    let mut op = ShFileOp { hwnd: MAIN.load(Relaxed), func: 3, from: from.as_ptr(), to: null(), flags: 0x50, aborted: 0, map: 0, title: null() };
+    trash(std::iter::once(p).chain(extra.iter().map(|e| e.as_path())))
+}
+// В корзину без своего вопроса; там, где корзины нет (сеть, часть съёмных дисков), Windows предупредит о безвозвратном удалении.
+fn trash<'a>(files: impl Iterator<Item = &'a Path>) -> bool {
+    let mut from: Vec<u16> = vec![];
+    for f in files { from.extend(f.to_string_lossy().encode_utf16()); from.push(0); } // список путей: каждый с нулём, в конце второй
+    from.push(0);
+    let mut op = ShFileOp { hwnd: MAIN.load(Relaxed), func: 3, from: from.as_ptr(), to: null(), flags: 0x4050, aborted: 0, map: 0, title: null() };
     let r = unsafe { SHFileOperationW(&mut op) };
     r == 0 && op.aborted == 0
 }
 fn delete_sel() {
     let h = sel_item();
     let Some(p) = (h != 0).then(|| node_path(h)).flatten().filter(|p| Some(p) != ROOT.get()) else { return };
-    if !recycle(&p) { return; }
+    let ex = if p.is_file() { note_atts(&p) } else { vec![] };
+    if !recycle(&p, &ex) { return; }
+    if let Some(d) = p.parent().filter(|_| p.extension().is_some()) { let _ = std::fs::remove_dir(d.join(ATT)); } // пустая папка вложений не остаётся
+    img_clear();
     tmsg(0x1101, 0, h);
     if CUR.lock().unwrap().as_ref().is_some_and(|c| c.starts_with(&p)) {
         *CUR.lock().unwrap() = None;
@@ -2403,8 +2580,7 @@ fn tree_rename(h: isize, name: &str) {
     let name = clean_name(name);
     let new = old.with_file_name(if old.is_dir() { name.to_string() } else { format!("{name}.{}", old.extension().unwrap_or_default().to_string_lossy()) });
     if name.is_empty() || new == old || new.exists() && new.to_string_lossy().to_lowercase() != old.to_string_lossy().to_lowercase() { return; }
-    if send(EM_GETMODIFY, 0, 0) != 0 { save_file(); }
-    if std::fs::rename(&old, &new).is_err() { return; }
+    if !flush() || std::fs::rename(&old, &new).is_err() { return; }
     let cur = CUR.lock().unwrap().clone();
     if let Some(r) = cur.as_ref().and_then(|c| c.strip_prefix(&old).ok()) { *CUR.lock().unwrap() = Some(if r.as_os_str().is_empty() { new.clone() } else { new.join(r) }); }
     if new.is_file() { relink(&old, &new); }
@@ -2414,6 +2590,135 @@ fn tree_rename(h: isize, name: &str) {
     if loaded && new.is_dir() { tree_reload(h); }
     title_sync();
     set_title("");
+}
+// ----- Перенос и копирование заметок вместе с вложениями -----
+// Вложения заметки лежат в "вложенные файлы" рядом с ней и вставлены ссылками ![[имя]] / ![](путь/имя); привязка по имени файла (как в img_find), поэтому перенос = те же имена в папке "вложенные файлы" новой папки.
+static DRAGR: AtomicBool = AtomicBool::new(false); // перетаскивание правой кнопкой: при отпускании - меню "Переместить / Копировать"
+static DRAGF: AtomicIsize = AtomicIsize::new(0); // перетаскиваемый узел-файл (0 - перетаскивания нет)
+static CLIPF: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None); // буфер дерева: файл и "вырезан?"
+fn ask(q: &str) -> bool { unsafe { MessageBoxW(MAIN.load(Relaxed), w(q).as_ptr(), w("Jot").as_ptr(), 0x24) == 6 } } // MB_YESNO | MB_ICONQUESTION, IDYES
+// Вхождения имени файла n в тексте: как есть и с "%20" вместо пробелов (стандартная запись ссылки в Markdown и Obsidian); перед именем - разделитель ссылки (/ [ ( < | " ' =),
+// после - её конец (] ) | > " ' # или пробел перед подписью). Разбор по вхождениям, а не по синтаксису: ловит ![[имя]], ![](путь/имя), <путь с пробелами>, пробелы без экранирования и <img src>.
+fn name_spans(txt: &str, n: &str, to: &str) -> Vec<(usize, usize, String)> {
+    let mut vs = vec![(n.to_string(), to.to_string())];
+    if n.contains(' ') { vs.push((n.replace(' ', "%20"), to.replace(' ', "%20"))); }
+    let mut v = vec![];
+    for (a, b) in vs {
+        for (i, _) in txt.match_indices(&a) {
+            let (p, q) = (txt[..i].chars().next_back(), txt[i + a.len()..].chars().next());
+            if !a.is_empty() && p.is_none_or(|c| "/\\[(<|\"'=\n\r".contains(c)) && q.is_none_or(|c| "])|>\"'# \n\r".contains(c)) { v.push((i, i + a.len(), b.clone())); }
+        }
+    }
+    v
+}
+// Имена вложений заметки: файлы папки вложений att, упомянутые в тексте.
+fn att_refs(txt: &str, att: &Path) -> Vec<String> {
+    std::fs::read_dir(att).into_iter().flatten().flatten().filter(|e| e.path().is_file()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| !name_spans(txt, n, "").is_empty()).collect()
+}
+// Ссылки на вложения с переименованными файлами (старое имя -> новое): все вхождения заменяются за один проход (цепочки "a -> a 2 -> a 2 2" невозможны); путь перед именем и "|размер" сохраняются.
+fn retarget(txt: &str, map: &[(String, String)]) -> String {
+    let mut sp: Vec<_> = map.iter().flat_map(|(o, n)| name_spans(txt, o, n)).collect();
+    sp.sort();
+    let (mut out, mut at) = (String::new(), 0);
+    for (a, b, r) in sp { if a >= at { out += &txt[at..a]; out += &r; at = b; } }
+    out + &txt[at..]
+}
+// Вложения, на которые ссылаются другие заметки той же папки (кроме src): их нельзя ни увозить, ни удалять вместе с заметкой.
+fn att_shared(sd: &Path, src: &Path) -> Vec<String> {
+    let sa = sd.join(ATT);
+    std::fs::read_dir(sd).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p != src && p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md") || x.eq_ignore_ascii_case("txt"))).flat_map(|p| att_refs(&std::fs::read_to_string(&p).unwrap_or_default(), &sa)).collect()
+}
+// Вложения заметки p, которые уйдут вместе с ней при удалении (общие с соседними заметками остаются).
+fn note_atts(p: &Path) -> Vec<PathBuf> {
+    let Some(sd) = p.parent() else { return vec![] };
+    let (sa, txt) = (sd.join(ATT), String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned());
+    let shared = att_shared(sd, p);
+    att_refs(&txt, &sa).into_iter().filter(|n| !shared.iter().any(|x| x.eq_ignore_ascii_case(n))).map(|n| sa.join(n)).collect()
+}
+// Одна заметка в папку to_dir. mv: перенос (занятое имя - подтверждение замены), иначе копия (занятое имя - подтверждение и "имя 2"). Вложения едут следом;
+// у занятого имени вложения оно получает инкремент, а ссылки в тексте правятся. При переносе вложение, нужное соседним заметкам старой папки, не удаляется оттуда, а копируется.
+fn transfer(src: &Path, to_dir: &Path, mv: bool) -> Option<PathBuf> {
+    let (sd, name) = (src.parent()?.to_path_buf(), src.file_name()?.to_string_lossy().into_owned());
+    if mv && sd == to_dir { return None; }
+    if !flush() { return None; } // на диске должен лежать актуальный текст
+    let mut dest = to_dir.join(&name);
+    if dest.exists() {
+        if mv { if !ask(&format!("В папке уже есть «{name}». Заменить?")) { return None; } }
+        else {
+            if !ask(&format!("В папке уже есть «{name}». Создать копию?")) { return None; }
+            dest = uniq(to_dir, &src.file_stem()?.to_string_lossy(), &src.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())));
+        }
+    }
+    let fail = || { error_box("Не удалось выполнить операцию."); None };
+    let raw = std::fs::read(src).ok()?;
+    if mv && dest.exists() && !trash(std::iter::once(dest.as_path())) { return fail(); } // заменяемая заметка уходит в корзину, а не затирается
+    let txt = String::from_utf8_lossy(&raw).into_owned();
+    let (sa, da) = (sd.join(ATT), to_dir.join(ATT));
+    let names = att_refs(&txt, &sa);
+    let mut map = vec![];
+    if !names.is_empty() {
+        if std::fs::create_dir_all(&da).is_err() { return fail(); }
+        let shared = if mv { att_shared(&sd, src) } else { vec![] };
+        for n in &names {
+            let (from, p) = (sa.join(n), Path::new(n));
+            let to = if da.join(n).exists() { uniq(&da, &p.file_stem().unwrap_or_default().to_string_lossy(), &p.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()))) } else { da.join(n) };
+            let keep = !mv || shared.iter().any(|x| x.eq_ignore_ascii_case(n));
+            let ok = std::fs::copy(&from, &to).is_ok() && (keep || std::fs::remove_file(&from).is_ok());
+            if !ok { return fail(); }
+            let nn = to.file_name()?.to_string_lossy().into_owned();
+            if nn != *n { map.push((n.clone(), nn)); }
+        }
+    }
+    let out = if map.is_empty() || std::str::from_utf8(&raw).is_err() { raw } else { retarget(&txt, &map).into_bytes() };
+    let done = write_atomic(&dest, &out).is_ok();
+    if !done || mv && std::fs::remove_file(src).is_err() { return fail(); }
+    if mv { let _ = std::fs::remove_dir(&sa); } // пустая папка вложений не остаётся (непустая не удаляется)
+    Some(dest)
+}
+// transfer + обновление дерева: перечитываются затронутые папки, новый файл выбирается (и открывается); открытая заметка, которую заменили или перенесли, перечитывается с диска.
+fn tree_transfer(src: PathBuf, to: PathBuf, mv: bool) {
+    let Some(dest) = transfer(&src, &to, mv) else { return };
+    if CUR.lock().unwrap().as_ref().is_some_and(|c| *c == src || *c == dest) { *CUR.lock().unwrap() = None; }
+    let (root, rp) = (tmsg(0x110A, 0, 0), ROOT.get().unwrap());
+    for d in if mv { vec![src.parent().unwrap_or(rp).to_path_buf(), to] } else { vec![to] } {
+        let h = if d == *rp { root } else { find_item(root, &d) };
+        if h != 0 { tree_reload(h); }
+    }
+    let h = find_item(root, &dest);
+    if h != 0 { tmsg(0x110B, 9, h); }
+    if CUR.lock().unwrap().is_none() { open_file(dest); }
+    title_sync();
+}
+// Вставка из буфера дерева в папку dir: вырезанное переносится (буфер очищается), скопированное копируется.
+fn tree_paste(dir: PathBuf) {
+    let c = CLIPF.lock().unwrap().clone();
+    let Some((p, cut)) = c else { return };
+    if !p.is_file() { *CLIPF.lock().unwrap() = None; return; }
+    if cut { *CLIPF.lock().unwrap() = None; }
+    tree_transfer(p, dir, cut);
+}
+fn tree_copy(cut: bool) { if let Some(p) = node_path(sel_item()).filter(|p| p.is_file()) { *CLIPF.lock().unwrap() = Some((p, cut)); } }
+// Перетаскивание файла на папку: цель под курсором подсвечивается (TVGN_DROPHILITE = 8), отпускание кнопки переносит файл.
+fn drag_target() -> isize {
+    let (mut c, t) = ([0i32; 2], TREE.load(Relaxed));
+    unsafe { GetCursorPos(&mut c); ScreenToClient(t, &mut c); }
+    let it = tmsg(0x1111, 0, [(c[1] as isize) << 32 | c[0] as u32 as isize, 0, 0].as_mut_ptr() as isize); // TVM_HITTEST
+    if it != 0 && node_path(it).is_some_and(|p| p.is_dir()) { it } else { 0 }
+}
+fn drag_hover() { let it = drag_target(); if tmsg(0x110A, 8, 0) != it { tmsg(0x110B, 8, it); } }
+fn drag_drop() {
+    let (src, it) = (DRAGF.swap(0, Relaxed), drag_target());
+    unsafe { ReleaseCapture(); }
+    let mv = if DRAGR.load(Relaxed) && it != 0 { unsafe { // как в Проводнике: правая кнопка - меню выбора действия, подсветка папки остаётся на время меню
+        let (mn, mut c) = (CreatePopupMenu(), [0i32; 2]);
+        for (id, tx) in [(1, "Переместить сюда"), (2, "Копировать сюда"), (0, ""), (3, "Отмена")] { AppendMenuW(mn, if id == 0 { 0x800 } else { 0 }, id, w(tx).as_ptr()); }
+        GetCursorPos(&mut c);
+        let r = TrackPopupMenu(mn, 0x102, c[0], c[1], 0, MAIN.load(Relaxed), null());
+        DestroyMenu(mn);
+        match r { 1 => Some(true), 2 => Some(false), _ => None }
+    } } else { Some(true) };
+    tmsg(0x110B, 8, 0);
+    if let (Some(mv), Some(s), Some(d)) = (mv, node_path(src), (it != 0).then(|| node_path(it)).flatten()) { if s.is_file() { tree_transfer(s, d, mv); } }
 }
 // Меню дерева по ПКМ: узел под курсором выделяется, как в Проводнике; пункты без цели (корень) недоступны.
 fn tree_menu() {
@@ -2427,7 +2732,8 @@ fn tree_menu() {
     let s = sel_item();
     let path = (s != 0).then(|| node_path(s)).flatten();
     let tgt = path.as_ref().is_some_and(|p| Some(p) != ROOT.get());
-    let items = [(1, "Новая заметка здесь", true), (2, "Новая папка здесь", true), (0, "", true), (3, "Переименовать (F2)", tgt), (4, "Удалить", tgt), (0, "", true), (5, "Показать в Проводнике", path.is_some()), (6, "Обновить дерево", true)];
+    let file = path.as_ref().is_some_and(|p| p.is_file());
+    let items = [(1, "Новая заметка здесь", true), (2, "Новая папка здесь", true), (0, "", true), (7, "Вырезать", file), (8, "Копировать", file), (9, "Вставить", CLIPF.lock().unwrap().is_some()), (0, "", true), (3, "Переименовать (F2)", tgt), (4, "Удалить", tgt), (0, "", true), (5, "Показать в Проводнике", path.is_some()), (6, "Обновить дерево", true)];
     unsafe {
         let mn = CreatePopupMenu();
         for (id, tx, on) in items { AppendMenuW(mn, if id == 0 { 0x800 } else if on { 0 } else { 1 }, id, w(tx).as_ptr()); } // MF_SEPARATOR / MF_GRAYED
@@ -2439,6 +2745,8 @@ fn tree_menu() {
             3 => { SetFocus(t); tmsg(0x1141, 0, s); }
             4 => delete_sel(),
             5 => if let Some(p) = path { let a = if p.is_dir() { format!("\"{}\"", p.display()) } else { format!("/select,\"{}\"", p.display()) }; ShellExecuteW(0, w("open").as_ptr(), w("explorer.exe").as_ptr(), w(&a).as_ptr(), null(), 1); },
+            7 | 8 => tree_copy(r == 7),
+            9 => tree_paste(target_dir().1),
             6 => { tree_reset(); let cur = CUR.lock().unwrap().clone(); if let Some(p) = cur { tree_select(tmsg(0x110A, 0, 0), &p); } } // замок отпущен до tree_select: тот может вызвать open_file
             _ => {}
         }
@@ -2453,7 +2761,9 @@ fn wrap_sel(a: &str, b: &str) {
     let (a16, b16): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
     let (al, bl, hi) = (a16.len(), b16.len(), hi.min(t.len()));
     let inner = String::from_utf16_lossy(&t[lo..hi]);
-    if lo >= al && hi + bl <= t.len() && t[lo - al..lo] == a16[..] && t[hi..hi + bl] == b16[..] {
+    let stars = |it: &mut dyn Iterator<Item = &u16>| it.take_while(|&&c| c == 42).count();
+    let n = stars(&mut t[..lo].iter().rev()).min(stars(&mut t[hi..].iter())); // "*" - курсив только при нечётном числе звёздочек: "**" - это жирный
+    if lo >= al && hi + bl <= t.len() && t[lo - al..lo] == a16[..] && t[hi..hi + bl] == b16[..] && (a != "*" || n % 2 == 1) {
         set_sel(lo - al, hi + bl);
         insert(&inner);
         set_sel(lo - al, hi - al);
@@ -2593,7 +2903,7 @@ fn set_icons(h: isize) {
 fn go_mini() {
     if MINION.swap(true, Relaxed) { return; }
     let m = MAIN.load(Relaxed);
-    if send(EM_GETMODIFY, 0, 0) != 0 { save_file(); }
+    flush();
     *NORM.lock().unwrap() = wrect(m);
     let sz = px(m, 56);
     let first = MPOS.lock().unwrap().is_none();
@@ -2629,7 +2939,12 @@ fn leave_mini() {
     layout();
     unsafe { SetFocus(RICH.load(Relaxed)); }
 }
-fn quit() { QUIT.store(true, Relaxed); if send(EM_GETMODIFY, 0, 0) != 0 { save_file(); } unsafe { DestroyWindow(MAIN.load(Relaxed)); } }
+fn quit() -> bool {
+    if !flush() && !ask("Заметка не сохранена. Всё равно закрыть программу?") { return false; }
+    QUIT.store(true, Relaxed);
+    unsafe { DestroyWindow(MAIN.load(Relaxed)); }
+    true
+}
 // Прилипание: значок остаётся внутри рабочей области своего монитора и прижимается к ближайшему краю; дальше таймер прячет его наполовину.
 fn snap(h: isize) {
     let r = wrect(h);
@@ -2675,7 +2990,7 @@ unsafe extern "system" fn mini_proc(h: isize, m: u32, wp: usize, lp: isize) -> i
                 let id = TrackPopupMenu(mn, 0x102, c[0], c[1], 0, h, null()); // TPM_RETURNCMD | TPM_RIGHTBUTTON
                 MENUON.store(false, Relaxed);
                 DestroyMenu(mn);
-                match id { 1 => leave_mini(), 2 => quit(), _ => {} }
+                match id { 1 => leave_mini(), 2 => { quit(); } _ => {} }
                 0
             }
             _ => DefWindowProcW(h, m, wp, lp),
@@ -2695,7 +3010,7 @@ fn command(id: usize) {
                 let pidl = SHBrowseForFolderW(&bi);
                 if pidl != 0 && SHGetPathFromIDListW(pidl, name.as_mut_ptr()) != 0 {
                     let d = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(260)]);
-                    if std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg(d).spawn().is_ok() { SendMessageW(MAIN.load(Relaxed), WM_CLOSE, 0, 0); }
+                    if d.to_lowercase() != ROOT.get().unwrap().to_string_lossy().to_lowercase() && quit() { let _ = std::process::Command::new(std::env::current_exe().unwrap_or_default()).arg(d).spawn(); } // окно уже уничтожено: новый процесс не спросит про второй экземпляр
                 }
             }
         }
@@ -2745,13 +3060,14 @@ fn find_changed() {
 }
 // Стили Common Controls v6 (тема дерева, подсказки, заглушка в поле поиска) без ресурсов и build.rs: манифест во временном файле + контекст активации.
 fn visual_styles() {
-    let m = std::env::temp_dir().join("jot.manifest");
+    let m = std::env::temp_dir().join(format!("jot-{}.manifest", std::process::id()));
     let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency></assembly>"#;
     unsafe {
         if std::fs::write(&m, xml).is_ok() {
             let p = w(&m.to_string_lossy());
             let h = CreateActCtxW(&[56, p.as_ptr() as usize, 0, 0, 0, 0, 0]); // ACTCTXW x64: cbSize, dwFlags, lpSource, ...
             if h != -1 { let mut ck = 0usize; ActivateActCtx(h, &mut ck); }
+            let _ = std::fs::remove_file(&m); // контекст уже собран: файл не нужен и не остаётся в %TEMP%
         }
         InitCommonControlsEx(&[8, 0x02 | 0x04]); // ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES
     }
@@ -2778,7 +3094,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 SetTimer(hwnd, 3, 530, 0);
                 let inst = GetModuleHandleW(null());
                 BAR.store(CreateWindowExW(0, w("JotBar").as_ptr(), null(), 0x5400_0000, 0, 0, 0, 0, hwnd, 2, inst, null_mut()), Relaxed); // CHILD | VISIBLE
-                let tr = CreateWindowExW(0, w("SysTreeView32").as_ptr(), null(), 0x5400_0000 | 1 | 8 | 0x20 | 0x1000 | 0x8000, 0, 0, 0, 0, hwnd, 3, inst, null_mut()); // HASBUTTONS | SHOWSELALWAYS | FULLROWSELECT | NOHSCROLL
+                let tr = CreateWindowExW(0, w("SysTreeView32").as_ptr(), null(), 0x5400_0000 | 1 | 8 | 0x1000 | 0x8000, 0, 0, 0, 0, hwnd, 3, inst, null_mut()); // HASBUTTONS | FULLROWSELECT | NOHSCROLL
                 let fd = CreateWindowExW(0, w("EDIT").as_ptr(), null(), 0x4400_0000 | 0x80 | 0x80_0000, 0, 0, 0, 0, hwnd, 4, inst, null_mut()); // ES_AUTOHSCROLL | WS_BORDER
                 (TREE.store(tr, Relaxed), FIND.store(fd, Relaxed));
                 let td = CreateWindowExW(0, w("EDIT").as_ptr(), null(), 0x4400_0000 | 0x80, 0, 0, 0, 0, hwnd, 9, inst, null_mut()); // без рамки: слит с редактором
@@ -2812,6 +3128,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 if DRAG.load(Relaxed) || in_gap(hwnd, p) { SetCursor(LoadCursorW(0, 32644)); return 1; } // IDC_SIZEWE
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
+            0x4A => { let d = &*(lp as *const [usize; 3]); open_ext(PathBuf::from(if d[1] as u32 == 0 { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(d[2] as *const u16, (d[1] as u32 as usize) / 2)) })); return 1; } // WM_COPYDATA: [dwData, cbData, lpData]
+            0x1C if wp != 0 => disk_check(), // WM_ACTIVATEAPP
+            0x200 if DRAGF.load(Relaxed) != 0 => drag_hover(),
+            0x202 | 0x205 if DRAGF.load(Relaxed) != 0 => drag_drop(), // WM_LBUTTONUP / WM_RBUTTONUP
+            0x215 if DRAGF.swap(0, Relaxed) != 0 => { tmsg(0x110B, 8, 0); } // WM_CAPTURECHANGED: захват потерян (Alt+Tab) - перетаскивание отменяется
             0x201 => if in_gap(hwnd, xy(lp)) { DRAG.store(true, Relaxed); SetCapture(hwnd); }
             0x200 if DRAG.load(Relaxed) => { SBW.store((xy(lp)[0] * 96 / px(hwnd, 96)).clamp(120, 600), Relaxed); layout(); }
             0x202 => { DRAG.store(false, Relaxed); ReleaseCapture(); }
@@ -2843,10 +3164,10 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             WM_COMMAND if lp != 0 && (wp >> 16) == 0 && SRCH.iter().any(|c| c.load(Relaxed) == lp) => match wp & 0xFFFF { 6 => find_jump(-1, false), 7 => find_jump(1, false), 8 => command(20), _ => {} }, // клики по значкам полосы поиска
             WM_COMMAND if lp == 0 => command(wp & 0xFFFF), // кнопки панели
             WM_NOTIFY if (*(lp as *const NmHdr)).code == 0xFFFF_FDEE && (*(lp as *const NmHdr)).id_from == rich as usize => tip_text(lp), // TTN_GETDISPINFOW
-            WM_NOTIFY if (*(lp as *const NmHdr)).hwnd_from == TREE.load(Relaxed) => tree_notify(lp),
+            WM_NOTIFY if (*(lp as *const NmHdr)).hwnd_from == TREE.load(Relaxed) => { if let Some(r) = tree_draw(lp) { return r; } tree_notify(lp) }
             WM_NOTIFY if (*(lp as *const NmHdr)).hwnd_from == rich && (*(lp as *const NmHdr)).code == EN_SELCHANGE => update(),
             WM_CLOSE => if QUIT.load(Relaxed) { DestroyWindow(hwnd); } else { go_mini(); }, // крестик - в мини-режим; выход: Ctrl+Q или меню значка
-            0x11 => { if send(EM_GETMODIFY, 0, 0) != 0 { save_file(); } return 1; } // WM_QUERYENDSESSION: заметка сохраняется до выключения Windows
+            0x11 => return flush() as isize, // WM_QUERYENDSESSION: заметка сохраняется до выключения Windows; не сохранилась - выключение откладывается
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -2855,7 +3176,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 }
 
 fn main() {
-    let arg = std::env::args_os().nth(1).map(PathBuf::from);
+    let arg = std::env::args_os().nth(1).map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into())); // только полный путь: с относительным SHFileOperationW удаляет мимо корзины
     let (root, file) = match arg {
         Some(p) if p.is_dir() => (p, None),
         Some(p) => (p.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| std::env::current_dir().unwrap_or_default(), |d| d.to_path_buf()), Some(p)),
@@ -2864,7 +3185,15 @@ fn main() {
     ROOT.set(root).ok();
     unsafe {
         SetProcessDpiAwarenessContext(-4); // PER_MONITOR_AWARE_V2; в рантайме, чтобы не тащить манифест и build.rs
-        visual_styles();
+        visual_styles(); // обе до вопроса о втором экземпляре: иначе окно вопроса размыто и в старом стиле
+        let o = FindWindowExW(0, 0, w("JotMainWindow").as_ptr(), null());
+        if o != 0 && !ask("Jot уже запущен. Запустить второй экземпляр?") { // нет: передаём файл (если был в аргументах), показываем открытое окно и выходим
+            let d: Vec<u16> = file.and_then(|f| std::path::absolute(f).ok()).map_or(vec![], |f| f.to_string_lossy().encode_utf16().collect()); // полный путь: рабочая папка у того окна другая
+            let mut r = 0usize;
+            SendMessageTimeoutW(o, 0x4A, 0, [0usize, d.len() * 2, d.as_ptr() as usize].as_ptr() as isize, 2, 5000, &mut r); // SMTO_ABORTIFHUNG
+            SetForegroundWindow(o); // право вывести окно вперёд есть у этого процесса (на его вопрос только что ответили)
+            return;
+        }
         if LoadLibraryW(w("Msftedit.dll").as_ptr()) == 0 { return error_box("Не найден Msftedit.dll."); } // регистрирует RICHEDIT50W
         let (inst, class) = (GetModuleHandleW(null()), w("JotMainWindow"));
         let wc = WndClassExW { cb_size: size_of::<WndClassExW>() as u32, style: 0, proc_: wnd_proc, cls_extra: 0, wnd_extra: 0, inst, icon: 0, cursor: LoadCursorW(0, 32512), bg: 0, menu: null(), class: class.as_ptr(), icon_sm: 0 };
@@ -2905,8 +3234,8 @@ fn main() {
                 let id = match msg.wparam { 0x53 => 101, 0x51 => 102, 0x54 => 15, 0xDC | 0xBE => 18, 0x4E => 2, 0x46 => 103, _ if ed => match msg.wparam { 0x43 => 104, 0x56 => 105, 0x58 => 106, 0x42 => 8, 0x49 => 9, 0x55 => 10, 0x4B => 14, _ => 0 }, _ => 0 };
                 if id != 0 {
                     match id {
-                        101 => save_file(),
-                        102 => quit(),
+                        101 => { save_file(); }
+                        102 => { quit(); }
                         103 => if SEARCH.load(Relaxed) { SetFocus(FIND.load(Relaxed)); SendMessageW(FIND.load(Relaxed), 0xB1, 0, -1); } else { command(19); }, // Ctrl+F: открыть поиск или вернуть фокус в поле
                         104 => { send(WM_COPY, 0, 0); } 105 => { send(WM_PASTE, 0, 0); } 106 => { send(WM_CUT, 0, 0); }
                         _ => command(id),
